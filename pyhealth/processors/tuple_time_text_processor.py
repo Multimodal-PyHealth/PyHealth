@@ -3,7 +3,6 @@ import torch
 import logging
 from .base_processor import FeatureProcessor, ModalityType, TemporalFeatureProcessor
 from . import register_processor
-from pyhealth.datasets.collate import _stack_positions
 
 logger = logging.getLogger(__name__)
 
@@ -233,6 +232,10 @@ class TupleTimeTextProcessor(TemporalFeatureProcessor):
             >>> value.shape, time.shape, tag
             (torch.Size([2, 2, 3]), torch.Size([2, 2]), ['note', 'note'])
         """
+        # Imported here: a module-level import makes ``import pyhealth.tasks``
+        # circular, since pyhealth.datasets imports pyhealth.tasks.
+        from pyhealth.datasets.collate import _stack_positions
+
         return _stack_positions(values)
 
     def __repr__(self):
