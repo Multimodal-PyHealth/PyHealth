@@ -46,6 +46,7 @@ import json
 import logging
 import math
 import os
+import pickle
 import resource
 import sys
 import threading
@@ -54,6 +55,7 @@ import warnings
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+import litdata
 import numpy as np
 import torch
 
@@ -530,6 +532,70 @@ def _positive_rate(samples: Any, label_key: str) -> Optional[float]:
     return round(positives / total, 4)
 
 
+def _note_stats(
+    sample_dataset: Any, key: str = "admission_note_times"
+) -> Optional[Dict[str, Any]]:
+    """Note, word and token counts over the whole cohort, before the split.
+
+    Words are whitespace-separated and counted on the text passed to the
+    tokenizer, read back from the ``task_df.ld`` cache that ``set_task``
+    leaves next to the processed samples. Tokens are counted after
+    truncation to ``max_length`` and include the special tokens. A statistic
+    whose source is unavailable (no raw-text cache, no tokenizer) is None.
+
+    Returns:
+        The statistics, or None if the run has no notes input or no samples.
+    """
+    processor = sample_dataset.input_processors.get(key)
+    if processor is None or len(sample_dataset) == 0:
+        return None
+
+    schema = processor.schema()
+    time_idx = schema.index("time")
+    mask_idx = schema.index("mask") if "mask" in schema else None
+    counts: List[int] = []
+    tokens: List[int] = []
+    for i in range(len(sample_dataset)):
+        note = sample_dataset[i][key]
+        counts.append(len(note[time_idx]))  # one timestamp per note
+        if mask_idx is not None:
+            tokens.extend(note[mask_idx].sum(dim=1).tolist())
+
+    words: List[int] = []
+    path = getattr(sample_dataset, "path", None)
+    raw_path = Path(path).parent / "task_df.ld" if path else None
+    if raw_path is not None and (raw_path / "index.json").exists():
+        for item in litdata.StreamingDataset(str(raw_path)):
+            texts, _ = pickle.loads(item["sample"])[key]
+            # "[SEP]" is the task's joiner between sections, not a word.
+            words.extend(
+                len(t.replace("[SEP]", " ").split()) for t in texts if t.strip()
+            )
+
+    patients = len(sample_dataset.patient_to_index) or len(sample_dataset)
+    max_length = getattr(processor, "max_length", None)
+    pct_at_max = None
+    if tokens and max_length:
+        at_max = sum(t >= max_length for t in tokens)
+        pct_at_max = round(100 * at_max / len(tokens), 2)
+    return {
+        "max_length": max_length,
+        "patients": patients,
+        "patients_with_notes": sum(c > 0 for c in counts),
+        "total_notes": sum(counts),
+        "mean_notes_per_patient": round(sum(counts) / patients, 4),
+        "max_notes_per_patient": max(counts),
+        "total_words": sum(words) if words else None,
+        "mean_words_per_note": round(sum(words) / len(words), 2) if words else None,
+        "mean_words_per_patient": round(sum(words) / patients, 2) if words else None,
+        "max_words_in_note": max(words) if words else None,
+        "mean_tokens_per_note": (
+            round(sum(tokens) / len(tokens), 2) if tokens else None
+        ),
+        "pct_notes_at_max_length": pct_at_max,
+    }
+
+
 def _build_unified_embedding(
     args: argparse.Namespace, sample_dataset: Any
 ) -> UnifiedMultimodalEmbeddingModel:
@@ -540,6 +606,33 @@ def _build_unified_embedding(
         cache_frozen_text=args.cache_frozen_text,
         max_frozen_text_cache=args.max_frozen_text_cache,
     )
+
+
+def _enable_grad_checkpointing(unified: Any) -> None:
+    """Turn on gradient checkpointing in every trainable text encoder.
+
+    Each BERT layer then drops its intermediate results after the forward
+    pass and recomputes them in the backward pass: far less memory, somewhat
+    slower, same math.
+
+    Raises:
+        ValueError: If there is no trainable text encoder to apply it to, so
+            the config never claims checkpointing that did not happen.
+    """
+    enabled = 0
+    for encoder in unified.encoders.values():
+        if hasattr(encoder, "gradient_checkpointing_enable") and any(
+            p.requires_grad for p in encoder.parameters()
+        ):
+            encoder.gradient_checkpointing_enable(
+                gradient_checkpointing_kwargs={"use_reentrant": False}
+            )
+            enabled += 1
+    if not enabled:
+        raise ValueError(
+            "--grad-checkpointing was passed, but this run has no trainable "
+            "text encoder to apply it to. Drop the flag."
+        )
 
 
 def _build_model(args: argparse.Namespace, sample_dataset: Any, unified):
@@ -992,6 +1085,8 @@ def run(args: argparse.Namespace, sample_dataset: Any = None) -> Path:
     )
 
     unified = _build_unified_embedding(args, sample_dataset)
+    if args.grad_checkpointing:
+        _enable_grad_checkpointing(unified)
     model = _build_model(args, sample_dataset, unified)
 
     loader_kwargs: Dict[str, Any] = {
@@ -1194,6 +1289,7 @@ def run(args: argparse.Namespace, sample_dataset: Any = None) -> Path:
         "note_length": getattr(note_processor, "max_length", None),
         "text_encoder": getattr(note_processor, "tokenizer_model", None),
         "positive_rate": _positive_rate(sample_dataset, label_key),
+        "note_stats": _note_stats(sample_dataset),
         "val_pr_auc_best": val_pr_auc_best,
         "split": {
             "train": len(train_ds),
@@ -1223,15 +1319,17 @@ def run(args: argparse.Namespace, sample_dataset: Any = None) -> Path:
         f"eval_seconds={eval_seconds:.3f} "
         f"inference_seconds={inference_seconds:.3f} "
         f"frozen_text_cache={metrics['frozen_text_cache']} "
-        f"train_step_flops={metrics['compute']['train_step_flops']}"
+        f"train_step_flops={metrics['compute']['train_step_flops']} "
+        f"note_stats={metrics['note_stats']}"
     )
 
-    # Hardware peaks and FLOPs go to the W&B run summary too, so runs can be
+    # Hardware peaks, FLOPs and note stats go to the W&B run summary too, so runs can be
     # sorted and filtered by them in the runs table, not only in metrics.json.
     wandb_logger.summary(
         {
             **{f"hardware/{k}": v for k, v in metrics["hardware"].items()},
             **{f"compute/{k}": v for k, v in metrics["compute"].items()},
+            **{f"notes/{k}": v for k, v in (metrics["note_stats"] or {}).items()},
         }
     )
     if snapshot is not None and snapshot.saved is not None:
@@ -1440,6 +1538,17 @@ def parse_args(argv: Optional[list] = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--grad-checkpointing",
+        action="store_true",
+        default=False,
+        help=(
+            "Recompute the trainable BERT encoder's intermediate results in "
+            "the backward pass instead of storing them. Uses far less GPU "
+            "memory and is somewhat slower; the math is unchanged. Not "
+            "allowed with --freeze-encoder, which stores none."
+        ),
+    )
+    parser.add_argument(
         "--cache-frozen-text",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -1532,6 +1641,12 @@ def parse_args(argv: Optional[list] = None) -> argparse.Namespace:
         )
     if args.amp_dtype is None:
         args.amp_dtype = "bf16"
+
+    if args.grad_checkpointing and args.freeze_encoder:
+        parser.error(
+            "--grad-checkpointing has no effect with --freeze-encoder: a "
+            "frozen encoder has no backward pass. Drop one of them."
+        )
 
     if args.memory_snapshot_batches < 1:
         parser.error(

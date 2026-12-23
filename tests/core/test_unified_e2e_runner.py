@@ -6,6 +6,7 @@ training, evaluation, inference, and ``metrics.json``.
 """
 
 import json
+import pickle
 import unittest
 from argparse import Namespace
 from pathlib import Path
@@ -63,6 +64,62 @@ class TestUnifiedE2ERunner(unittest.TestCase):
         self.assertEqual(args.max_frozen_text_cache, 1_000_000)
         self.assertEqual(args.accumulation_steps, 1)
         self.assertFalse(args.use_amp)
+
+    def test_grad_checkpointing_flag(self):
+        runner = _runner()
+        base = ["--ehr-root", "/tmp/does-not-exist"]
+        self.assertFalse(runner.parse_args(base).grad_checkpointing)
+        args = runner.parse_args(base + ["--grad-checkpointing"])
+        self.assertTrue(args.grad_checkpointing)
+        with self.assertRaises(SystemExit):
+            runner.parse_args(base + ["--grad-checkpointing", "--freeze-encoder"])
+
+    def test_grad_checkpointing_keeps_gradients_and_stores_less(self):
+        from transformers import BertConfig, BertModel
+
+        runner = _runner()
+        torch.manual_seed(0)
+        bert = BertModel(
+            BertConfig(
+                vocab_size=50, hidden_size=16, num_hidden_layers=3,
+                num_attention_heads=2, intermediate_size=32,
+            )
+        ).train()
+        unified = Namespace(
+            encoders={"notes": bert, "labs": torch.nn.Linear(2, 2)}
+        )
+        ids = torch.randint(1, 50, (4, 12))
+
+        def step():
+            stored = [0]
+
+            def pack(tensor):
+                stored[0] += tensor.numel()
+                return tensor
+
+            bert.zero_grad()
+            torch.manual_seed(1)  # same dropout masks both times
+            with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
+                out = bert(input_ids=ids).last_hidden_state[:, 0]
+            in_forward = stored[0]
+            out.pow(2).sum().backward()
+            grads = [p.grad.clone() for p in bert.parameters() if p.grad is not None]
+            return in_forward, grads
+
+        plain_stored, plain_grads = step()
+        runner._enable_grad_checkpointing(unified)
+        self.assertTrue(bert.is_gradient_checkpointing)
+        ckpt_stored, ckpt_grads = step()
+
+        self.assertLess(ckpt_stored, plain_stored / 2)
+        self.assertEqual(len(plain_grads), len(ckpt_grads))
+        for a, b in zip(plain_grads, ckpt_grads):
+            torch.testing.assert_close(a, b)
+
+        # Nothing trainable to checkpoint: refuse rather than mislead.
+        bert.requires_grad_(False)
+        with self.assertRaisesRegex(ValueError, "no trainable text encoder"):
+            runner._enable_grad_checkpointing(unified)
 
     def test_no_cache_flag(self):
         runner = _runner()
@@ -276,6 +333,7 @@ _EXPECTED_METRICS_KEYS = (
     "test_scores",    "note_length",
     "text_encoder",
     "positive_rate",
+    "note_stats",
     "val_pr_auc_best",
 )
 
@@ -601,6 +659,70 @@ class RunStatsHelperTest(unittest.TestCase):
         samples = [{"y": 1}, {"y": 0}, {"y": 0}, {"y": 0}, {"y": 0}]
         self.assertEqual(runner._positive_rate(samples, "y"), 0.2)
         self.assertIsNone(runner._positive_rate([], "y"))
+
+    def test_note_stats_counts_raw_words_and_truncated_tokens(self):
+        runner = _runner()
+
+        class _Notes:
+            max_length = 4
+
+            def schema(self):
+                return ("value", "mask", "token_type_ids", "time", "type_tag")
+
+        class _Samples(list):
+            input_processors = {"admission_note_times": _Notes()}
+            patient_to_index = {"p0": [0], "p1": [1]}
+
+        def processed(mask):
+            mask = torch.tensor(mask, dtype=torch.long).reshape(-1, 4)
+            return {
+                "admission_note_times": (
+                    mask, mask, mask, torch.zeros(len(mask)), "note",
+                )
+            }
+
+        samples = _Samples(
+            [processed([[1, 1, 1, 1], [1, 1, 1, 0]]), processed([])]
+        )
+        raw = [
+            (["a: one two [SEP] b: three four", "c: five"], [0.0, 1.0]),
+            ([], []),
+        ]
+        with TemporaryDirectory() as tmp:
+            samples.path = str(Path(tmp) / "samples_x.ld")
+            stats = runner._note_stats(samples)
+            self.assertEqual(stats["total_notes"], 2)
+            self.assertIsNone(stats["total_words"])  # no raw-text cache
+
+            raw_path = Path(tmp) / "task_df.ld"
+            raw_path.mkdir()
+            (raw_path / "index.json").write_text("{}")
+            items = [
+                {"sample": pickle.dumps({"admission_note_times": r})} for r in raw
+            ]
+            with mock.patch.object(
+                runner.litdata, "StreamingDataset", return_value=items
+            ):
+                stats = runner._note_stats(samples)
+        self.assertEqual(
+            stats,
+            {
+                "max_length": 4,
+                "patients": 2,
+                "patients_with_notes": 1,
+                "total_notes": 2,
+                "mean_notes_per_patient": 1.0,
+                "max_notes_per_patient": 2,
+                "total_words": 8,
+                "mean_words_per_note": 4.0,
+                "mean_words_per_patient": 4.0,
+                "max_words_in_note": 6,
+                "mean_tokens_per_note": 3.5,
+                "pct_notes_at_max_length": 50.0,
+            },
+        )
+        samples.input_processors = {}
+        self.assertIsNone(runner._note_stats(samples))
 
     def test_peak_rss_is_positive_mib(self):
         runner = _runner()
