@@ -7,6 +7,13 @@ from pyhealth.tasks.base_task import BaseTask
 
 logger = logging.getLogger(__name__)
 
+# Patients NotesLabsMIMIC4 has seen, and skipped for having no notes and no
+# labs, counted per process (set_task workers each keep their own).
+# Module-level rather than on the task, because vars(task) is hashed into the
+# task cache key.
+_notes_labs_seen = 0
+_notes_labs_skipped_empty = 0
+
 
 class BaseMultimodalMIMIC4Task(BaseTask):
     """Base class for multimodal MIMIC-IV tasks.
@@ -120,6 +127,11 @@ class BaseMultimodalMIMIC4Task(BaseTask):
     @staticmethod
     def _parse_note_sections(text: str, note_type: str) -> dict[str, str]:
         """Split a note into {lowercased_header: content_text} pairs."""
+        # MIMIC-IV-Note puts a space on the "blank" lines between sections
+        # ("\n \n"). Strip trailing blanks so those count as the "\n{2,}"
+        # that ends a section; otherwise one section swallows the rest of
+        # the note, discharge disposition included.
+        text = re.sub(r'[ \t]+\n', '\n', text)
         ext_text = text + '\n\n'
         if note_type == "radiology":
             section_re = re.compile(r'([a-zA-Z ]+):[ \t\n]+(.+?)\n{2,}', re.DOTALL)
@@ -427,6 +439,10 @@ class NotesLabsMIMIC4(BaseMultimodalMIMIC4Task):
         icd_codes: (only when ``include_icd=True``) Diagnosis + procedure codes
             per admission with inter-admission time offsets.
 
+    A patient with no notes and no labs in the observation window is skipped
+    (no sample), and the skips are logged. ICD codes do not count, so the
+    cohort is the same with or without ``include_icd``.
+
     Args:
         window_hours: Hours from admission for lab collection. ``0``
             (default) collects for the full admission span.
@@ -469,6 +485,11 @@ class NotesLabsMIMIC4(BaseMultimodalMIMIC4Task):
         include_icd: bool = False,
     ) -> None:
         super().__init__(window_hours=window_hours)
+        # 2: patients with no notes and no labs are no longer emitted.
+        # 3: note sections end at space-only blank lines (MIMIC-IV-Note
+        #    layout), so discharge extraction stops at the chief complaint.
+        # Set here, not in the base class, so LabsMIMIC4 caches stay valid.
+        self.emitted_data_version = 3
         self.include_icd = include_icd
         schema = dict(self._BASE_INPUT_SCHEMA)
         if include_icd:
@@ -482,6 +503,8 @@ class NotesLabsMIMIC4(BaseMultimodalMIMIC4Task):
         )
 
     def __call__(self, patient: Any) -> list[dict[str, Any]]:
+        global _notes_labs_seen, _notes_labs_skipped_empty
+        _notes_labs_seen += 1
         if not patient.get_events(event_type="patients"):
             return []
 
@@ -564,6 +587,30 @@ class NotesLabsMIMIC4(BaseMultimodalMIMIC4Task):
                     all_icd_times.append(
                         self._hours_since(admission_time, time_origin)
                     )
+
+        if not all_note_texts and not all_lab_times:
+            # Nothing to model: the unified sequence would be empty, and a
+            # batch made only of such patients has zero length and crashes
+            # the backbone. Decided on notes and labs only, so the cohort
+            # does not change with include_icd.
+            _notes_labs_skipped_empty += 1
+            logger.debug(
+                "NotesLabsMIMIC4: skipping patient %s: no notes and no labs "
+                "in the observation window.",
+                patient.patient_id,
+            )
+            if (
+                _notes_labs_skipped_empty == 1
+                or _notes_labs_skipped_empty % 100 == 0
+            ):
+                logger.info(
+                    "NotesLabsMIMIC4: skipped %d of %d patients seen so far "
+                    "in this worker (no notes and no labs; latest: %s).",
+                    _notes_labs_skipped_empty,
+                    _notes_labs_seen,
+                    patient.patient_id,
+                )
+            return []
 
         record: dict[str, Any] = {
             "patient_id": patient.patient_id,
