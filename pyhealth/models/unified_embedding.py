@@ -392,7 +392,21 @@ class UnifiedMultimodalEmbeddingModel(nn.Module):
         if processor.is_token():
             from transformers import AutoModel
 
-            bert = AutoModel.from_pretrained(processor.tokenizer_model)
+            # Load safetensors to avoid torch.load(weights_only=True) failing on
+            # legacy (pre-1.6) pytorch_model.bin checkpoints.
+            try:
+                bert = AutoModel.from_pretrained(
+                    processor.tokenizer_model, use_safetensors=True
+                )
+            except OSError:
+                # Some repos (e.g. emilyalsentzer/Bio_ClinicalBERT) only ship a
+                # legacy .bin on main; HF's auto-converted safetensors lives in
+                # an open PR ref.
+                bert = AutoModel.from_pretrained(
+                    processor.tokenizer_model,
+                    revision="refs/pr/16",
+                    use_safetensors=True,
+                )
             if freeze:
                 for p in bert.parameters():
                     p.requires_grad = False
